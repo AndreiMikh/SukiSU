@@ -1,0 +1,130 @@
+# Workflow: Clone a SukiSU-Nova Branch, Upload it as a Zip Artifact
+# Mirror it Incrementally into a Branch of this Repository
+name: 📦 SukiSU-Nova Main Source
+on:
+  # Manual Trigger Only, with a Branch Picker
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "SukiSU-Nova Branch to Clone"
+        required: true
+        default: main
+        type: choice
+        options:
+          - main
+          - builtin
+          - builtin-new
+
+# Default Token is Read-Only; Pushing is Done with Mirror Token Instead
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: 📦 Clone, Archive and Mirror SukiSU-Nova Source
+    runs-on: ubuntu-24.04
+    env:
+      # Make the Chosen Branch Available to Every Step as a Shell Variable
+      SELECTEDBRANCH: ${{ inputs.branch }}
+    steps:
+      # 1. Clone the Upstream Source (Latest Snapshot Only)
+      - name: 📥 Clone Selected SukiSU-Nova Branch
+        run: |
+          # Fast Shallow Clone (Latest Snapshot Only); Retry up to 5 Times
+          # HTTP/1.1 is more Reliable Against this Upstream Server
+          git config --global http.version HTTP/1.1
+          for ATTEMPT in 1 2 3 4 5; do
+            # Remove Leftovers From a Previous Failed Attempt
+            rm -rf SukiSU-Nova
+            if git clone --depth=1 --single-branch --no-tags \
+                 --branch "${SELECTEDBRANCH}" \
+                 https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git \
+                 SukiSU-Nova; then
+              echo "└─ [Info] 📥 Clone Succeeded on Attempt ${ATTEMPT}"
+              exit 0
+            fi
+
+            echo "└─ [Warn] ⚠️ Clone Failed on Attempt ${ATTEMPT}, Retrying in 15 Secs..."
+            sleep 15
+          done
+          echo "└─ [Error] ⚠️ Clone Failed After 5 Attempts"
+          exit 1
+
+      # 2. Record Commit and Branch Names For Later Steps
+      - name: 🪪 Record SukiSU-Nova Source Commit
+        id: source
+        working-directory: SukiSU-Nova
+        run: |
+          # 7-Character Short Hash of the Cloned Commit
+          SOURCECOMMIT=$(git rev-parse --short=7 HEAD)
+          # Replace '/' in Branch Names so they are Valid in Artifact and Branch Names
+          SAFEBRANCH="${SELECTEDBRANCH//\//-}"
+          # Capitalize First Letter of Branch Name
+          CAPBRANCH="${SAFEBRANCH^}"
+          # Expose Values to Later Steps as an Output
+          echo "commit=${SOURCECOMMIT}" >> "$GITHUB_OUTPUT"
+          echo "safebranch=${SAFEBRANCH}" >> "$GITHUB_OUTPUT"
+          echo "capbranch=${CAPBRANCH}" >> "$GITHUB_OUTPUT"
+          echo "└─ [Info] 🌿 Source Branch : ${SELECTEDBRANCH}"
+          echo "└─ [Info] 🪪 Source Commit : ${SOURCECOMMIT}"
+
+      # 3. Zip the Source (Without Git Metadata)
+      - name: 📦 Create Source Zip
+        run: |
+          zip -qr SukiSU-Nova.zip SukiSU-Nova \
+            -x "SukiSU-Nova/.git/*"
+          echo "└─ [Info] 📦 Source Archive Created : SukiSU-Nova.zip"
+
+      # 4. Upload the Zip as a Workflow Artifact
+      - name: 📤 Upload zip Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SukiSU-Nova-${{ steps.source.outputs.capbranch }}-Source-(${{ steps.source.outputs.commit }})
+          path: SukiSU-Nova.zip
+          compression-level: 0      # Zip is Already Compressed
+          if-no-files-found: error
+          retention-days: 7
+
+      # 5. Incremental Mirror: Keep History, Commit Only Real Changes
+      - name: 🪞 Mirror to SukiSU-Nova Branch (Incremental)
+        env:
+          TARGETREPOSITORY: https://x-access-token:${{ secrets.MIRRORTOKEN }}@github.com/${{ github.repository }}.git
+          MIRRORBRANCH: SukiSU-Nova-${{ steps.source.outputs.capbranch }}
+          SOURCECOMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          # Fetch the Existing Mirror Branch so its History is Kept
+          # If it Does Not Exist Yet, Start a Fresh Repository For it Instead
+          if git clone --depth=1 --single-branch --no-tags \
+               --branch "${MIRRORBRANCH}" "${TARGETREPOSITORY}" mirror; then
+            echo "└─ [Info] 🪞 Existing Mirror Branch Found"
+          else
+            echo "└─ [Info] 🆕 Mirror Branch Not Found, Creating it"
+            git init -q -b "${MIRRORBRANCH}" mirror
+            git -C mirror remote add origin "${TARGETREPOSITORY}"
+          fi
+
+          # Sync Upstream Files Onto the Mirror Working Tree
+          #  Delete               : Remove Files that No Longer Exist Upstream
+          #  Exclude='Git'        : Never Touch Git Metadata (Source or Mirror)
+          #  Exclude Workflows    : Upstream Workflow Files must Not be Pushed
+          #                         Otherwise the Default token Would be Rejected
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='.github/workflows' \
+            SukiSU-Nova/ mirror/
+
+          cd mirror
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          # Nothing Changed Upstream Since the Last Mirror: Stop Here
+          if git diff --cached --quiet; then
+            echo "└─ [Info] 🎉 No Changes, Nothing to Push"
+            exit 0
+          fi
+
+          # Normal Commit + Normal Push (No Force), so History is Preserved
+          git commit -q -m "Mirror SukiSU-Nova ${SELECTEDBRANCH} @ ${SOURCECOMMIT}"
+          git push origin HEAD:refs/heads/"${MIRRORBRANCH}"
+          echo "└─ [Info] 🪞 Pushed Changes For ${SOURCECOMMIT} to ${MIRRORBRANCH}"
